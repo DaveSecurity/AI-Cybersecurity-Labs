@@ -1,0 +1,299 @@
+\documentclass[9pt]{extarticle}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{mathptmx}
+\usepackage{graphicx,booktabs,longtable,pdflscape,array,xcolor,enumitem,caption,amsmath}
+\usepackage[hidelinks]{hyperref}
+\usepackage{newunicodechar}
+\newunicodechar{←}{\ensuremath{\leftarrow}}
+\newunicodechar{→}{\ensuremath{\rightarrow}}
+\newunicodechar{×}{\ensuremath{\times}}
+\newunicodechar{≈}{\ensuremath{\approx}}
+\newunicodechar{≤}{\ensuremath{\leq}}
+\newunicodechar{≥}{\ensuremath{\geq}}
+\newunicodechar{±}{\ensuremath{\pm}}
+\newunicodechar{−}{\ensuremath{-}}
+\setlist{nosep,leftmargin=*}
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+\setlength{\tabcolsep}{4pt}
+\newcommand{\Q}[1]{\par\smallskip\textbf{\textit{Q: #1}}\enspace$\rightarrow$\enspace}
+
+\begin{document}
+
+\begin{center}
+{\Large\bfseries Lab 2 -- Model engineering on API-call sequences}\\[3pt]
+{\large Group \textbf{18} \enspace -- \enspace Andrea De Vito (s349609), Davide Di Pasquale (s348493),\\ Gabriele Audo (s349636), Gabriele Loguercio Polosa (s348818)}\\[4pt]
+Politecnico di Torino -- A.Y. 2026/2027
+\end{center}
+
+\textbf{Conventions.} R$n$ refers to run $n$ of the logbook (Appendix~A), which is also the Markdown header of its cell in the notebook. ``Val'' is the validation set (4,898 samples: 183 goodware, 4,715 malware). All numbers are copied from the printed outputs of the notebook, with the same decimals. All models were trained on an NVIDIA GeForce RTX 3050 Laptop GPU; the CPU was used only in the two timing runs (R9, R14). Every run starts from \texttt{set\_seed(42)}, which fixes the seeds of Python, NumPy and PyTorch; the shuffle tests use seeds 0--4; the PyTorch version (2.14.1) is printed in the notebook (Task 6).
+
+%==================================================================
+\section{Task 1 -- Look at the data before you model it}
+
+\textbf{Class balance.} The training file has 16,325 sequences: 15,714 malware (96.26\%) and 611 goodware (3.74\%). The test file has 6,505: 6,262 malware and 243 goodware, with the same proportions (96.26\% / 3.74\%). A classifier that always answers ``malware'' therefore reaches an accuracy of 96.26\% on both sets while never recognising a single goodware. Accuracy is misleading here because it is dominated by the majority class: any error on the 243 test goodware moves it by less than 4 points.
+
+\Q{Which metric(s) will you report, and what are the consequences of a false negative compared with a false positive?}
+For a single sample, a missed malware (false negative) is the worse error: the malicious program runs unnoticed, and the course slides make the same point. A false positive (a goodware flagged as malware) is cheaper for one sample, but in real use most programs are benign, so even a small false-positive rate turns into many alarms and users stop trusting the detector. We therefore do not tilt the metric towards one class. We select every model on \textbf{macro-F1}, which weighs the F1 of the two classes equally, so that the rare class counts as much as the majority. We do not use the weighted or micro-averaged F1, which the course also mentions: with 96\% malware they are dominated by the majority class, and the always-malware classifier already reaches a weighted F1 of about 0.94 and a micro F1 of 0.96 (its accuracy), so they would hide exactly the errors on the rare class. Next to it we always report the per-class view that matters for a detector: the goodware recall and precision, and the number of \textbf{missed malware}. As a reference, the always-malware classifier has a macro-F1 of about 0.49 (F1 0 for goodware, about 0.98 for malware): every model must beat this floor.
+
+\textbf{How we handle the imbalance.} We use class weights in the loss, computed on the training partition only (Section~2). We prefer them to resampling because they leave the data unchanged: no goodware is duplicated and no malware is thrown away.
+
+\textbf{Sequence lengths.}
+\Q{Are the two distributions similar? Report minimum, maximum and typical length, and consider how the differences might affect the models of Task 3.}
+No. Train sequences go from 60 to 90 calls (mean 75.03, median 75.0); test sequences from 70 to 100 (mean 86.33, median 87.0), so the test traces are on average 11.30 calls longer (Fig.~\ref{fig:lengths}). 40.6\% of the test sequences are longer than the longest training sequence, and 32.0\% of the training sequences are shorter than the shortest test one. We normalised the histogram (\texttt{density=True}) because the two sets have different sizes, so that their shapes can be compared. The length is not linked to the label: in train, goodware and malware have the same quartiles (67/75/82 vs 67/75/83), and the same holds in test (79/87/94 vs 78/87/94). The length therefore cannot act as a shortcut for the classifier.
+
+\emph{Consequences.} A model with a fixed input size (the FFNN of Task 3) must choose a length $L$. With $L=90$, 40.6\% of the test sequences are truncated; with $L=100$, the weights of positions 91--100 would never receive a training signal, since no training sequence reaches them. Models that read sequences of any length (RNN, GNN) do not lose calls, but they will meet longer inputs than in training. For a BoW model, raw counts grow with the length, which is why we test counts against relative frequencies (R3).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\textwidth]{figures/fig_lengths.pdf}
+\caption{Distribution of the sequence lengths in the full \texttt{train.json} and in \texttt{test.json} (one bin per length, normalised to area 1). The test traces are longer, and 40.6\% of them exceed the training maximum of 90 (dashed line).}
+\label{fig:lengths}
+\end{figure}
+
+\textbf{Validation split.} We keep 30\% of \texttt{train.json} for validation (stratified, \texttt{random\_state=42}): 11,427 sequences for training and 4,898 for validation, with the same goodware share (3.75\% and 3.74\%). The test set is used only for the final evaluation and for diagnostics that are never used to select a model. With 183 goodware in validation, one goodware is worth about 0.5 points of goodware recall: a larger split would make the selection less noisy, a smaller one would leave too few goodware to compare models at all. We use a single hold-out split instead of k-fold because each run would otherwise cost $k$ trainings, and our budget is about 30 runs for the whole lab. We checked for leakage: there are no duplicated sequences inside \texttt{train.json}, between the training and validation partitions, or between training and test. \emph{Known limit:} the validation set inherits the 60--90 lengths of train, so it cannot show how a model behaves on the longer test sequences.
+
+\textbf{Vocabulary.} We build the vocabulary only on the training partition, so that validation and test behave like data the model has never seen. It contains \textbf{254} distinct API calls.
+\Q{Are there API calls in the test set that do not appear in the training partition? How many, and how many test samples contain them?}
+Yes, but very few: 3 distinct calls (ControlService, NtDeleteKey, WSASocketA), each in one test sample, so 3 samples (0.05\% of the test set), all malware. The validation set also has 4 unseen calls (InternetOpenUrlW, InternetReadFile, NtLoadKey, SendNotifyMessageW) in 4 samples: the split put them only in validation. In the sequence models we map unseen calls to an \texttt{<UNK>} token, as suggested in the course. Since no training sequence contains an unknown call, the \texttt{<UNK>} embedding is never trained: the model cannot really exploit the novelty of a call, but with 3 test samples the impact is negligible.
+
+%==================================================================
+\section{Shared setup of the neural models (Tasks 2--5)}
+Every model is trained with the same functions, so that two runs differ only in what the logbook says. This was not our first setup. The first drafts of Tasks 3 and 4 (rows D and D4 of the logbook) estimated the class weights on the whole \texttt{train.json}, validation included, and their call IDs were not reproducible between kernel restarts. We fixed both problems (weights from the training partition only, a fixed order for the IDs) and repeated those tasks with the setup below.
+\begin{itemize}
+\item \emph{Class weights.} Inverse class frequency on the training partition (428 goodware, 10,999 malware): weights 13.349299 for goodware and 0.5194563 for malware, so a goodware error costs about 26 times a malware error. The loss is the weighted cross-entropy.
+\item \emph{Optimiser and regularisation.} Adam, lr $10^{-3}$, batch size 128, as recommended in the course, with a light weight decay ($10^{-4}$). Dropout 0.2 is used only in the FFNN-based models (Tasks 2--3). The recurrent and graph models (Tasks 4--5) have no dropout: we kept them as close as possible to the course notebooks, so that the differences between variants come only from the cell, the direction or the aggregation. Since R12, R16 and R17 overfit, dropout (0.2--0.5, as suggested in the course) is an option we did not test and a limit of these comparisons. We keep the weight decay light on purpose: it pulls every weight towards zero at every step, while the weight of a rare call is updated by the data only when a sample containing it is in the batch. A strong decay would mostly erase the rare features, and goodware-specific features are rare by construction.
+\item \emph{Depth.} Two hidden layers (128 and 64). The course suggests starting from 3--5, but we have only 428 training goodware: every extra layer adds weights fitted on these few examples, and R1/R2 already overfit after 8--12 epochs. R5 later confirmed that depth adds little.
+\item \emph{Early stopping on macro-F1, not on the validation loss} (patience 10, at most 60 epochs). The weighted loss measures how confident the predictions are, not only whether they are right, so it can rise while the decisions improve. We saw this in R3, R7, R10 and R12 (Fig.~\ref{fig:r7} and~\ref{fig:rnn}), where stopping on the loss would have kept much worse models.
+\item \emph{Selection rule} (Task 2C). (1) The candidates are the runs within 0.02 macro-F1 of the best one: with 183 goodware, the goodware recall fluctuates by about 3 points (5--6 samples), which moves macro-F1 by about 0.01, and we treat twice that as noise. (2) Among the candidates, a run is discarded if its missed malware exceed the lowest count by more than $2\sqrt{n_1+n_2}$ (about two standard deviations of the difference of two counts), because a missed malware is the worst error (Task 1). (3) Among the remaining runs we keep the simplest one.
+\item \emph{Training times} come from the final execution. Between executions they changed by up to $2\times$ while the metrics stayed identical, so we read only large differences in time as real.
+\end{itemize}
+
+%==================================================================
+\section{Task 2 -- The Bag-of-Words baseline}
+
+\textbf{2A -- Unigram BoW.} We fit \texttt{CountVectorizer} on the training partition only and feed relative frequencies to the FFNN (R1).
+\Q{How many columns, and why? What is a row? Can the order be recovered?}
+254 columns, one per distinct call of the training vocabulary. Each row is one sequence, and each entry says how often that call occurs in it. The order cannot be recovered: the vector says how often a call occurs, not where.
+\Q{Two different sequences with the same unigram vector? What is lost? Can sequences with the same calls give different vectors?}
+\texttt{A B C A} and \texttt{A C B A} give the same vector, although the order differs: all the order is lost, local and global. Two sequences made of the same kinds of calls can still differ if the frequencies differ: \texttt{A B C A} (A twice) vs \texttt{A B B C} (B twice). Both cases are run in the notebook on a toy vectorizer.
+\Q{What does CountVectorizer do with out-of-vocabulary calls at test time?}
+It raises no error and ignores them silently, since they have no column. This affects 3 test samples (3 calls ignored).
+
+\textbf{Result (R1).} Validation macro-F1 \textbf{0.7417}, far above the 0.49 floor. The model finds 139 of 183 goodware (recall 0.7596) but its goodware precision is only 0.3861: it also labels 221 malware as goodware. The class weights push it towards goodware, and with a 3.74\% prior even a small false-positive rate on malware outnumbers the real goodware.
+
+\textbf{2B -- Bigram BoW.} \emph{Expectation:} adjacent pairs should help, because the same call can be benign or suspicious depending on what follows it (e.g., allocating memory and then writing into another process). We expected the gain to come mostly from goodware precision.
+\Q{Did the results match your expectations?}
+Yes. With unigrams and bigrams (5,483 columns: 254 unigrams + 5,229 bigrams) the validation macro-F1 rises from 0.7417 (R1) to \textbf{0.8418} (R2). The gain comes from goodware precision and from fewer missed malware (221 → 88), while the goodware recall changes little (Table~\ref{tab:bow}). Pairs help because they describe short behaviours rather than isolated calls: two programs can use the same calls in different combinations. The price is a sparser input (1.12\% non-zero entries) and more pairs never seen in training: 7.06\% of the validation and 9.15\% of the test samples contain at least one, against 0.05\% for unigrams. Our first data loader converted the sparse matrix one row at a time, and R2 took about 60 s; converting one mini-batch at a time brought it down to 13.6 s, so the time comparison with R1 now measures the model and not the data loading.
+
+\textbf{Shuffle test.} We shuffle the calls inside each test sequence (5 seeds) and re-evaluate the same models. An assertion in the notebook confirms that the unigram vectors do not change at all, as expected, since shuffling keeps the counts. The bigram vectors change in 6,499 of 6,505 rows: shuffling destroys most adjacent pairs and creates new ones. The unigram model keeps the same score (0.7457, 0 predictions changed), while the bigram model R2 falls from 0.8244 to 0.5295, with 1218 ± 17 predictions changed. The bigram model therefore relies on adjacent pairs. The shuffled bigram score is even below the unigram one: shuffling does not only remove pairs, it creates pairs the model has never seen together.
+
+\textbf{2C -- Choosing the baseline.} Three runs, one change each (Table~\ref{tab:bow}). \emph{R3 (←R2): raw counts instead of frequencies.} Equivalent on validation (0.8445 vs 0.8418), so the normalisation step is not needed. We expected counts to suffer on the longer test sequences; the test diagnostic, never used for selection, contradicts this hypothesis and is consistent with our choice (on length $>90$, 0.8718 for R3 vs 0.8456 for R2). \emph{R4 (←R2): dropout 0.5.} The train/validation gap shrank as predicted, but macro-F1 fell to 0.8152 and the best epoch came earlier (24 vs 35): less overfitting did not mean better decisions. \emph{R5 (←R3): a linear model.} With 10968 parameters instead of 710338 it reaches 0.8258, within our predicted gap: most of the signal is linear, and the hidden layers help mainly on the missed malware (85 vs 126).
+
+\emph{Selection (rule of Section 2).} R3 is the best (0.8445); R2 (0.8418) and R5 (0.8258) are within 0.02. R5 misses 126 malware against 85 for R3: the difference (41) is above the threshold $2\sqrt{85+126}\approx 29$, so R5 is discarded. R2 misses 88 (within noise) and has the same number of parameters, but needs a normalisation step: \textbf{R3 is our BoW baseline, with validation macro-F1 0.8445}. R5 finds 10 more goodware than R3, but that difference is within noise. We fixed the first and third steps of the rule before running, and added the missed-malware step after seeing R5, consistently with Task 1.
+
+\begin{table}[t]
+\centering\small
+\caption{BoW runs. Validation (val) numbers select the model; the test columns are diagnostics, never used for selection. Missed malware out of 4,715. Shuffled = mean of 5 shuffles.}
+\label{tab:bow}
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+Run & val macro-F1 & gw recall & gw precision & missed malware & best / run epochs & time & test macro-F1 & test shuffled\\
+\midrule
+R1 unigram frequencies & 0.7417 & 0.7596 & 0.3861 & 221 & 24 / 34 & 12.0 s & 0.7457 & 0.7457\\
+R2 (←R1) + bigrams & 0.8418 & 0.7923 & 0.6223 & 88 & 35 / 45 & 13.6 s & 0.8244 & 0.5295\\
+\textbf{R3 (←R2) counts} & \textbf{0.8445} & 0.7923 & 0.6304 & 85 & 19 / 29 & 11.5 s & 0.8396 & 0.5507\\
+R4 (←R2) dropout 0.5 & 0.8152 & 0.8142 & 0.5379 & 128 & 24 / 34 & 10.7 s & 0.8220 & 0.4981\\
+R5 (←R3) linear & 0.8258 & 0.8470 & 0.5516 & 126 & 45 / 55 & 14.5 s & 0.8211 & 0.5308\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%==================================================================
+\section{Task 3 -- FFNN: forcing sequences into fixed windows}
+
+\Q{Why can an FFNN not consume a variable-length sequence directly? How will you pad and/or truncate?}
+Its first layer has one weight per input value, so the input size is fixed when the network is built. Every sequence must be brought to the same length $L$: shorter ones are padded at the end with a \texttt{<PAD>} ID (0, with \texttt{padding\_idx} so that its embedding stays zero), longer ones are truncated, keeping the first $L$ calls.
+
+\textbf{Choice of $L$.} We take $L=90$, the longest training sequence. No training or validation sequence is truncated, so the gap to the BoW on validation cannot come from lost calls. In test, 2,639 sequences (40.6\%) are longer and lose their last calls: 14,601 calls, 2.6\% of all the test calls. With $L=100$ we would keep them, but the weights of positions 91--100 would only ever see padding during training.
+
+\textbf{Two encodings.} \emph{Before training:} integer IDs give the calls an order that means nothing (our IDs follow the alphabetical order of the names), so two calls whose names are alphabetically close get close values although they may do unrelated things. On top of this, after scaling to $[0,1]$ the padding (0) and the first calls of the alphabet (about 0.008) are almost the same number. We therefore expected learnable embeddings to be far better. \emph{Integer IDs (R6, ←R3):} macro-F1 0.5168, barely above the floor; goodware recall 0.1093 and 286 missed malware. \emph{Embeddings of dimension 32, flattened (R7, ←R6):} 0.6576.
+
+\Q{Do the two encodings achieve similar performance? Does one take longer to train or show less stable training?}
+No. Only the embeddings learn something useful. R6 is the unstable one: its validation loss stays near 0.63 and its metrics jump from epoch to epoch, because the model only moves its decision threshold. R7 learns fast but overfits strongly (Fig.~\ref{fig:r7}): the training loss is almost 0 after 5 epochs while the validation loss grows from the first epoch, from about 0.5 to above 2. Macro-F1, however, still improves slowly until epoch 16, which is why we stop on macro-F1 and not on the loss. Per epoch the two are almost the same (0.281 vs 0.312 s), although R7 has 19× more parameters (385346 vs 20034): with a model this small, fixed costs dominate (R9). \emph{R8 (←R7): embedding dimension 8.} We expected less overfitting with 4× fewer first-layer weights; the curves look the same as R7 and macro-F1 is 0.6421 (−0.0155, within noise). The number of parameters is therefore not the main limit.
+
+\emph{Selection.} R7 and R8 are within 0.02; R8 misses 151 malware and R7 119, a difference of 32 just below the threshold $2\sqrt{119+151}\approx 33$ (a borderline case); R8 is simpler (102722 parameters), so \textbf{R8 is the best FFNN}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/fig_r7_curves.png}
+\caption{R7 (embeddings of dimension 32 + FFNN): weighted cross-entropy loss (left) and validation metrics (right); epochs are counted from 0. The validation loss rises from the first epoch while macro-F1 keeps improving until epoch 16: the loss and the decisions disagree, which is why early stopping uses macro-F1.}
+\label{fig:r7}
+\end{figure}
+
+\Q{Compare your best FFNN with the BoW baseline. Does keeping call positions improve classification?}
+No, it makes it clearly worse: 0.6421 for R8 vs 0.8445 for R3. R8 finds 62 of 183 goodware (R3: 145) and misses 151 malware (R3: 85). Truncation is not the cause, since no validation sequence is cut. After flattening, the same call at position 10 and at position 11 goes through different weights, so every pattern must be learned separately at every position. The issue is not the number of parameters (R3 has 710338, more than any FFNN), but how much data each weight sees: in R3 the weight of a call is updated by every sample containing it, in the FFNN only by the samples that have it at that exact position. With 428 training goodware, the FFNN memorises instead of generalising.
+
+\Q{Compare the training time per epoch of the best FFNN on CPU and GPU (R9).}
+For R8's configuration, 5 epochs on each device: 0.246 s per epoch on the CPU and 0.270 s on the GPU, so the GPU is \textbf{not faster} (0.91x). We had predicted a gain of at most 2--3×; there is none. The model is tiny and a batch has only 128 sequences, so each step does little computation, and the fixed costs of the GPU (building and copying the batch, launching the operations) take as long as the whole computation on the CPU.
+
+\Q{Order ablation: compare performance before and after shuffling. What does it suggest about the use of positions?}
+We first truncate to the 90 calls the model sees, then shuffle only those, and pad afterwards, so the padding positions are unchanged (checked with assertions). On the test set R8 goes from 0.6061 to 0.5404 ± 0.0072, and 604 ± 23 predictions change (9.3\%). The model does use positions, but much less than the bigram BoW (−0.2889): it has the order in its input but extracts little from it. Above the floor, what remains is which calls are present. On the truncated test sequences ($>90$) R8 neither loses nor gains (0.6053 vs 0.6074), while R3 gains (0.8207 → 0.8718): for the BoW a longer trace is more evidence, while the FFNN never sees the extra calls.
+
+%==================================================================
+\section{Task 4 -- RNN: full order, any length}
+Same setup as before, plus gradient clipping at norm 1.0: backpropagation through time multiplies the gradient by the recurrent weights once per step (60--100 steps here), and clipping prevents a single exploding update from destroying the model. Architecture: embedding of dimension 32, one recurrent layer with 64 hidden units, a linear output on the final hidden state.
+
+\Q{Do you still need to pad or truncate? Do you need to truncate test sequences longer than the training ones?}
+No truncation: an RNN applies the same weights at every step and can read 60 or 100 calls with the same parameters. Padding is still needed, but only to build batches, since a batch is one tensor. We pad at the end and use \texttt{pack\_padded\_sequence} with the true lengths, so the RNN stops at the last real call and the padding never enters the hidden state. The test sequences of 91--100 calls are read entirely; the open question is whether the model generalises beyond the 90 steps it saw in training, which we check below.
+
+\Q{Compare the number of trainable parameters of RNN and FFNN. Would it grow with a longer input?}
+The vanilla RNN has 14,594 parameters, 7× fewer than R8 (102,722). With $L=100$ instead of 90 the FFNN grows (R8: 112,962, +10,240; R7: +40,960), because its first layer has weights for each position. The RNN does not change: the length only says how many times the same matrices are applied.
+
+\textbf{Unidirectional vanilla RNN (R10, ←R7).} Macro-F1 \textbf{0.7591}, as predicted: well above R8 (+0.1170), below R3. Sharing the weights over positions is what the FFNN lacked. \emph{Training difficulties} (Fig.~\ref{fig:rnn}, top): the curves are noisy (loss spikes, goodware recall jumping between about 0.45 and 0.85) and learning is slow (best epoch 42). Likely causes: (i) the gradient passes through up to 90 multiplications by the recurrent weights, so early calls have little influence (vanishing gradient), while occasional large updates are capped by clipping but still undo progress; (ii) the class weights make the few goodware of a batch dominate its gradient; (iii) 183 validation goodware make every epoch noisy. \emph{What R10 suggests:} the classifier sees only the hidden state after the last call, so if the early calls fade it decides mainly on the end of the trace. The two remedies are reading backwards and gated cells.
+
+\Q{Is using information from later calls appropriate for this task?}
+In our setting, yes: each trace is complete, recorded in a sandbox before the decision, so reading it backwards uses nothing the detector would not have. In real-time detection (e.g., an EDR that must stop a program before it does damage), the future calls do not exist yet, so a bidirectional model cannot be used: only a unidirectional one can update its decision call by call.
+
+\textbf{Bidirectional RNN (R11, ←R10).} 0.7834 (+0.0243, just above noise). The gain is all on the malware side: missed malware fall from 172 to 84, while the goodware found drop from 132 to 110 (within noise). This supports, without proving, that R10 forgets the beginning of the trace; R11 also has more parameters (20,994).
+
+\textbf{LSTM: bidirectional (R12, ←R11), then a unidirectional check (R13, ←R12).} We chose bidirectional because R11 was the best so far, the backward direction helped on missed malware, and our detection happens after execution. Changing only the cell from R11 isolates the effect of the gates. Since the gates attack the same problem (forgetting early calls), we also tested whether the forward direction alone is enough. R12 reaches \textbf{0.8499} (+0.0665 over R11). It is equal to R3 on macro-F1 but misses fewer malware (58 vs 85, beyond the threshold $\approx 24$; Table~\ref{tab:rnn}). In the first 25 epochs it learns faster and more smoothly than the vanilla RNNs, then it overfits (Fig.~\ref{fig:rnn}, bottom). R13 is within noise on macro-F1 (0.8313) but misses 85 malware against 58. This is the same pattern as R10 → R11, so two independent pairs of runs agree: the backward direction reduces missed malware. By our selection rule, \textbf{R12 is the best RNN}, since R13 misses significantly more malware. R13 keeps an advantage the rule does not measure: it could run during execution.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/fig_rnn_curves.png}
+\caption{The three recurrent variants: R10 (vanilla RNN, top), R11 (bidirectional RNN, middle) and R12 (bidirectional LSTM, bottom). Left: weighted cross-entropy loss; right: validation metrics; epochs are counted from 0, and the y-axes have different scales. R10 and R11 are noisy (loss spikes, goodware recall jumping between epochs), and their validation loss rises after its minimum around epochs 8 and 13. R12 learns faster and more smoothly in the first $\sim$25 epochs (lowest validation loss $\approx 0.30$), then overfits while macro-F1 still improves slowly until its best epoch (45).}
+\label{fig:rnn}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\caption{Recurrent runs on validation, with the BoW baseline and the best FFNN. Parameters do not depend on the sequence length for the RNNs.}
+\label{tab:rnn}
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+Run & val macro-F1 & gw recall & gw precision & missed malware & parameters & best / run epochs & s / epoch & total time\\
+\midrule
+R3 BoW bigram counts & 0.8445 & 0.7923 & 0.6304 & 85 & 710338 & 19 / 29 & 0.397 & 11.5 s\\
+R8 FFNN (emb dim 8) & 0.6421 & 0.3388 & 0.2911 & 151 & 102722 & 17 / 27 & 0.316 & 8.5 s\\
+R10 vanilla RNN & 0.7591 & 0.7213 & 0.4342 & 172 & 14594 & 42 / 52 & 1.010 & 52.5 s\\
+R11 bidirectional RNN & 0.7834 & 0.6011 & 0.5670 & 84 & 20994 & 43 / 53 & 1.698 & 90.0 s\\
+\textbf{R12 bidirectional LSTM} & \textbf{0.8499} & 0.7268 & 0.6963 & 58 & 58626 & 45 / 55 & 1.961 & 107.8 s\\
+R13 LSTM & 0.8313 & 0.7486 & 0.6171 & 85 & 33410 & 33 / 43 & 1.170 & 50.3 s\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Q{Compare the training time per epoch of the RNN and FFNN. Which is faster, and why?}
+The FFNN: 0.316 s per epoch for R8 against 1.010--1.961 s for the RNNs (Table~\ref{tab:rnn}), although the RNNs have fewer parameters. The FFNN computes each layer for the whole batch with one matrix multiplication, while an RNN must compute $h_t$ after $h_{t-1}$, up to 90 steps forward and 90 backward, which the GPU cannot parallelise. The two directions of a bidirectional model are independent, so they cost less than 2× (about 1.7× here). The RNNs also need more epochs (best epochs 33--45 against 17), so in total they cost 50.3--107.8 s against 8.5 s.
+
+\Q{Compare the training time per epoch of the best RNN on CPU and GPU (R14).}
+For R12, 5 epochs per device: 15.140 s per epoch on the CPU and 1.543 s on the GPU, so the GPU is \textbf{9.81x faster}, above the 5× we predicted, and the opposite of the FFNN (R9: 0.91x). Each step of the bidirectional LSTM multiplies the whole batch by four gate matrices in two directions, 60--100 times per sequence: enough work for the GPU's parallel units to pay off their fixed costs. A full training of R12 would take about 14 minutes on the CPU instead of under 2.
+
+\Q{Order ablation: how does performance change? Does the model use call order?}
+Same calls, same lengths and padding, only the order changes (5 seeds). On the test set R12 falls from 0.8133 to 0.5385 ± 0.0066, 1031 ± 18 predictions change (15.9\%), and the missed malware go from 86 to 907. The model uses the order heavily: once it is destroyed, many malware look benign. The drop is as large as for the bigram BoW (−0.2889) and four times that of the FFNN. Since R3 sees only single calls and adjacent pairs, this suggests that most of the order information the BiLSTM exploits is local, although shuffling cannot separate local from long-range order. On the long test sequences R12 does better, as the BoW does (0.7949 for length $\le 90$, 0.8417 for $>90$): its hidden state does not drift beyond the 90 steps seen in training.
+
+\Q{Compare your best RNN with the FFNN and BoW models. Does processing the calls sequentially improve classification?}
+Partly. It is far better than fixed positions (0.8499 vs 0.6421 on validation) and than single calls (0.7417), because the weights are shared over positions while the order is kept. It does not beat the bigram baseline: equal on validation (0.8499 vs 0.8445, with fewer missed malware), lower on test (0.8133 vs 0.8396). Per length subset, the malware recall on test is the same as R3 (0.9857 vs 0.9830 for length $\le 90$, 0.9870 vs 0.9902 for $>90$), while R3 finds more goodware (0.6908 vs 0.5855 and 0.7692 vs 0.7253): the validation advantage on malware does not hold on test.
+
+Possible reasons: the useful order seems mostly local, which bigrams give explicitly; the BiLSTM must learn which sequences matter from 428 goodware and compress each trace into 2 × 64 numbers, so it overfits and its validation score is optimistic (−0.0366 on test, against −0.0049 for R3). It also costs about 9 times more training time (107.8 s vs 11.5 s).
+
+%==================================================================
+\section{Task 5 -- GNN: the sequence as a graph}
+
+\textbf{Graph construction.} One node per \emph{distinct} call; a directed edge $a \rightarrow b$ if $a$ is immediately followed by $b$ at least once, without a weight; node feature = a learnable embedding of the call ID (dimension 32). It is the simplest form of the transition graph and gives the three GNNs the same input. On the training partition a graph has on average 22.0 nodes and 39.7 distinct edges, for 74.1 transitions.
+\Q{What information does the graph preserve and lose? Can you recover the order and the counts?}
+It keeps which calls occur and which pairs follow each other at least once; with two message-passing layers a node also sees chains of two transitions. It loses how many times calls and transitions occur (almost half of the transitions collapse into an existing edge), where things happen in the trace, and the length. Neither the order (\texttt{A B A B} and \texttt{B A B A} give the same graph) nor the counts (a call seen once and one seen twenty times are one node each) can be recovered.
+\Q{What would self-loops and cycles represent?}
+A self-loop would be a call immediately repeated, which cannot happen because consecutive repetitions were removed, so our graphs have no self-loops, except one validation graph where two different unseen calls in a row both became \texttt{<UNK>}. A cycle means the program comes back to a call later, a repeated behaviour such as reading a file in several steps. Cycles are the norm here, but the graph says that a behaviour repeats, not how many times.
+\Q{What node features will you use?}
+A learnable embedding of the call ID: Task 3 showed that integer IDs impose a meaningless order (R6), while embeddings let similar calls get similar vectors. The call identity is the only information a node has.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\textwidth]{figures/fig_graph.pdf}
+\caption{Graph of a training malware of 60 calls with 8 distinct calls (8 nodes, 14 edges). Nodes show the call and how many times it occurs; edges show how many times the transition occurs. These counts are drawn only to explain the conversion: the model receives the nodes and edges, not the counts. The full sequence is printed in the notebook (Section 5.0).}
+\label{fig:graph}
+\end{figure}
+
+\textbf{Visualisation} (Fig.~\ref{fig:graph}). The sequence starts with GetSystemMetrics → FindResourceExW → LoadResource → … → NtCreateFile and then loops over file reading and memory handling: SetFilePointer → NtReadFile occurs 12 times, NtReadFile alone 22 times. In the graph the loop becomes a few edges, and NtReadFile is a single node, just like GetSystemMetrics, which is called once.
+
+\Q{Do you need padding or truncation with a GNN?}
+No. Each layer computes messages along the edges with weights shared by all nodes, so it works on graphs of any size, and mean pooling turns any graph into a vector of fixed size. A batch is a set of disconnected graphs, so there is nothing to fill or cut. The FFNN needed exactly 90 positions and truncated 2.6\% of the test calls. Moreover, the size of a graph is the number of distinct calls, not the length: test graphs are only slightly larger (24.3 vs 22.0 nodes).
+
+\textbf{GCN, GraphSAGE and GAT} (embedding 32, two layers of 64, mean pooling, linear output; everything else as before). GCN sums a node and its neighbours through the \emph{same} weights, normalised by the degrees; GraphSAGE keeps \emph{separate} weights for the node and for the mean of its neighbours; GAT weighs the neighbours (and the node itself) with learned attention (4 heads, averaged). \emph{Results} (Table~\ref{tab:gnn}): GraphSAGE (R16) reaches 0.8193, far above GCN (R15, 0.7481) and GAT (R17, 0.7239). We had predicted GraphSAGE > GCN, and GAT within noise of the best; GAT was wrong. The models that mix a call with its neighbours through the same weights lose its identity, and GraphSAGE misses 101 fewer malware than GCN while finding the same number of goodware. Attention has little to choose from (fewer than 2 incoming edges per node on average) and its extra parameters make GAT overfit earliest. GCN stopped while its validation loss was still decreasing, so it may be slightly under-trained by our stopping rule.
+
+\textbf{Two targeted runs on GraphSAGE.} \emph{R18 (←R16): one edge per transition (parallel edges)}, to put the counts back. We expected a small gain; macro-F1 fell to 0.7563 (−0.0630) with 197 missed malware. A likely reason, not tested: with a mean over neighbours, frequent loops (e.g., ×12) drown the transitions that occur once, which may be the telling ones. In the BoW every pair has its own weight, so this does not happen. \emph{R19 (←R16): undirected edges}, so that a call also hears the calls that follow it, by analogy with Task 4. Within noise (0.8150) and no fewer missed malware (90 vs 79): a single mean cannot tell predecessors from successors. \emph{Selection:} R19 is within noise on both steps but R16 is simpler, so \textbf{R16 is the best GNN}.
+
+\begin{table}[t]
+\centering\small
+\caption{GNN runs on validation, with the BoW baseline and the best RNN.}
+\label{tab:gnn}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Run & val macro-F1 & gw recall & gw precision & missed malware & parameters & best / run epochs & s / epoch\\
+\midrule
+R3 BoW bigram counts & 0.8445 & 0.7923 & 0.6304 & 85 & 710338 & 19 / 29 & 0.397\\
+R12 bidirectional LSTM & 0.8499 & 0.7268 & 0.6963 & 58 & 58626 & 45 / 55 & 1.961\\
+R15 GCN & 0.7481 & 0.6995 & 0.4156 & 180 & 14594 & 25 / 35 & 0.874\\
+\textbf{R16 GraphSAGE} & \textbf{0.8193} & 0.6940 & 0.6165 & 79 & 20738 & 40 / 50 & 1.028\\
+R17 GAT & 0.7239 & 0.6448 & 0.3770 & 195 & 34050 & 14 / 24 & 1.182\\
+R18 GraphSAGE, parallel edges & 0.7563 & 0.7650 & 0.4154 & 197 & 20738 & 19 / 29 & 1.161\\
+R19 GraphSAGE, undirected & 0.8150 & 0.7104 & 0.5909 & 90 & 20738 & 43 / 53 & 0.887\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Q{Order ablation: compare with the original test graphs. Does the model use the transitions?}
+We rebuild each graph from the shuffled sequence: the nodes stay the same (checked), while only 18.7\% of the edges survive and 99.7\% of the graphs get a self-loop. R16 falls from 0.7972 to 0.5859 ± 0.0050, 848 ± 13 predictions change (13.0\%), and the missed malware go from 99 to 761. The model uses the transitions. The drop is smaller than for R3 and R12 and the shuffled score is higher, probably because GraphSAGE's separate node weights still see which calls are present, which shuffling does not touch. Part of the drop may also come from the never-seen self-loops. Like the BoW and the RNN, the GNN does better on long test sequences (0.7853 → 0.8162).
+
+\Q{Compare your best GNN with the BoW, FFNN and RNN. Does the graph representation improve classification?}
+Partly: better than fixed positions (0.8193 vs 0.6421 on validation) and than single calls (0.7417), but not better than the bigram BoW (−0.0252 on validation, just beyond noise; 0.7972 vs 0.8396 on test) or the BiLSTM. Possible reasons: (i) the graph keeps the \emph{presence} of pairs while R3 counts them, and adding counts as parallel edges made things worse (R18); (ii) mean pooling turns about 22 nodes into one average, so a rare but telling transition counts little, while in the BoW it has its own weight; (iii) the choice of aggregation matters a lot (GCN and GAT lose 0.07--0.10 to GraphSAGE), which again suggests that much of the signal is in \emph{which} calls and pairs occur; (iv) the graph loses the order between transitions, so it cannot use what the BiLSTM gained by reading the beginning of the trace last.
+
+%==================================================================
+\section{Task 6 -- Verdict: where do the gains stop?}
+For each approach we use the model selected on validation. Test score = macro-F1 on the 6,505 test samples; shuffled = mean of 5 shuffles of the same trained model; time = total training time of the selected run on the GPU (no hyperparameter search included).
+
+\begin{table}[h]
+\centering\small
+\caption{Final comparison on the test set. gw = goodware. $^\dagger$R3's per-class test values are printed only per length subset ($\le 90$ / $>90$): gw recall 0.6908 / 0.7692, malware recall 0.9830 / 0.9902.}
+\label{tab:final}
+\begin{tabular}{@{}lcccccccl@{}}
+\toprule
+Model (run) & test macro-F1 & gw recall & malware recall & training time & epochs (best) & parameters & test shuffled & worth the cost?\\
+\midrule
+Unigram BoW (R1) & 0.7457 & 0.7202 & 0.9588 & 12.0 s & 34 (24) & 41026 & 0.7457 & reference\\
+Bigram BoW (R3) & \textbf{0.8396} & $\dagger$ & $\dagger$ & 11.5 s & 29 (19) & 710338 & 0.5507 & \textbf{yes}\\
+Best FFNN (R8) & 0.6061 & 0.2551 & 0.9673 & 8.5 s & 27 (17) & 102722 & 0.5404 & no\\
+Best RNN (R12) & 0.8133 & 0.6379 & 0.9863 & 107.8 s & 55 (45) & 58626 & 0.5385 & no\\
+Best GNN (R16) & 0.7972 & 0.6173 & 0.9842 & 51.4 s & 50 (40) & 20738 & 0.5859 & no\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Q{Which approaches improved over the simpler models? When did complexity bring little or nothing?}
+The clear improvement is from single calls to adjacent pairs: +0.0939 on test (0.7457 → 0.8396) at the same cost, and on validation the missed malware fall from 221 (R1) to 85 (R3). The BiLSTM and the GNN beat the FFNN and the unigram BoW, but neither beats the bigram BoW. Little or nothing came from: fixed positions (the FFNN is worse than both BoW models); hidden layers inside the BoW (the linear R5 reaches 0.8211 on test with 65× fewer parameters); the BiLSTM (equal on validation, lower on test, at about 9× the training time of R3); attention and transition counts in the GNNs (R17, R18). Inside the RNNs, the gates gave the largest gain (+0.0665, R11 → R12).
+
+\Q{What do the results suggest about call frequencies, local order and longer-range dependencies?}
+\emph{Which calls occur} is already a strong signal: the order-blind unigram model reaches 0.7457. How it is coded matters little (counts and frequencies are equivalent, R2 vs R3), and in the graph the presence of transitions worked better than their frequency (R16 vs R18). \emph{Local order} adds the main extra signal: bigrams give the largest gain of the lab, and every model that sees adjacent pairs loses a lot when they are destroyed (R3 0.8396 → 0.5507, R12 0.8133 → 0.5385, R16 0.7972 → 0.5859), while the FFNN, which uses order little, loses less (0.6061 → 0.5404). Since R3 sees only single calls and adjacent pairs and loses as much as the BiLSTM, most of the useful order looks local.
+
+\emph{Longer-range dependencies}: we found no evidence that they add anything. The only effect specific to the RNNs is that reading backwards reduced the missed malware twice on validation (R10 → R11, R13 → R12), which points to the beginning of the trace rather than to long chains, and it did not hold on test.
+
+\emph{What these experiments cannot establish:} shuffling destroys local and long-range order together; shuffled inputs contain pairs (and, in graphs, self-loops) never seen in training, so a shuffled score is a lower bound, not a measure of what a model knows without order (the shuffled BiLSTM, 0.5385, is far below the unigram BoW, 0.7457); each configuration was trained once, with one seed; with 183 validation and 243 test goodware, differences of about 0.02 are noise; and we did not try longer n-grams or models restricted to long-range patterns.
+
+\Q{Were the improvements worth the additional training time and complexity?}
+Only up to the bigram BoW. Bigrams give the largest gain at no extra cost, with a simple and deterministic model. The BiLSTM needs about 9× the training time of R3, a GPU (about 14 minutes per training on the CPU, R14) and many more design choices (padding and packing, clipping, cell and direction). The GNN needs about 4.5× the time, a graph design, an extra library, and is not fully reproducible on the GPU (atomic additions). Neither scores higher on test.
+
+\emph{Why the BoW keeps up:} the useful order seems mostly local, and bigrams hand it to the classifier as explicit counts; with 428 training goodware the neural models overfit and their validation scores are optimistic (from validation to test, −0.0366 for R12 and −0.0221 for R16, against −0.0049 for R3); the traces are short (60--100 calls, no consecutive repetitions) and dominated by a few loops (Fig.~\ref{fig:graph}), which leaves little room for long-range structure.
+
+\emph{Was there a neural advantage?} On validation the BiLSTM missed fewer malware than R3 (58 vs 85), consistently with the effect of the backward direction in two pairs of runs. On test, however, its malware recall per length subset is the same as R3's, and it finds fewer goodware, so we cannot claim a real advantage. The comparison would change for detection during execution, where a BoW of the whole trace is not available and a unidirectional LSTM (R13) could decide call by call; we did not evaluate that setting.
+
+\textbf{Verdict.} On this dataset the gains stop at the bigram BoW: counting single calls and adjacent pairs captures nearly all the information the more complex models extract, at a fraction of the cost.
+
+\clearpage
+\input{logbook_table.tex}
+
+\end{document}
